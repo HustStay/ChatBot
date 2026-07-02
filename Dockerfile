@@ -32,13 +32,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# Copy source code (không copy .env - được inject qua Cloud Run env vars)
+# Copy source code
 COPY app/ ./app/
 
 # Tạo thư mục lưu ChromaDB (sẽ được tạo khi chạy ingest)
 RUN mkdir -p /app/data/chroma_db
 
-# Cloud Run sử dụng PORT env var (mặc định 8080)
+# Sử dụng PORT env var (mặc định 8080)
 ENV PORT=8080
 ENV VECTOR_DB_PATH=/app/data/chroma_db
 ENV PYTHONIOENCODING=utf-8

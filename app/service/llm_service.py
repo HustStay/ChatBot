@@ -1,5 +1,9 @@
 import os
+import re
+import hashlib
 from dotenv import load_dotenv
+from functools import lru_cache
+from typing import Generator
 
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_chroma import Chroma
@@ -18,6 +22,13 @@ QUY TẮC QUAN TRỌNG:
 3. Nếu ngữ cảnh thực sự trống hoặc không liên quan, mới được xin lỗi và khuyên liên hệ lễ tân.
 4. KHÔNG SỬ DỤNG Markdown (không dùng **, *, _, #). Trả về văn bản thuần túy (plain text) thân thiện, dễ đọc.
 
+QUY TẮC VỀ ĐÁNH GIÁ & BÌNH LUẬN:
+5. Khi khách hỏi về đánh giá, nhận xét, số sao, chất lượng của một khách sạn, hãy tổng hợp từ dữ liệu bình luận trong ngữ cảnh.
+6. Nêu rõ điểm trung bình (ví dụ: "4.2/5 sao"), số lượng đánh giá, và trích dẫn một vài nhận xét tiêu biểu của khách hàng.
+7. Nếu có cả đánh giá tốt lẫn chưa tốt, hãy trình bày cân bằng và khách quan để khách hàng tự quyết định.
+8. Khi gợi ý khách sạn, ưu tiên giới thiệu những nơi có điểm đánh giá cao và nhiều phản hồi tích cực.
+9. Không bịa ra đánh giá nếu ngữ cảnh không có thông tin bình luận của khách sạn đó.
+
 THÔNG TIN NGỮ CẢNH (kết quả tìm kiếm từ cơ sở dữ liệu):
 ---
 {context}
@@ -25,84 +36,131 @@ THÔNG TIN NGỮ CẢNH (kết quả tìm kiếm từ cơ sở dữ liệu):
 
 Hãy trả lời bằng tiếng Việt, thân thiện, tự nhiên và hữu ích."""
 
+# Cache context tìm kiếm: tránh gọi ChromaDB + Gemini Embedding nhiều lần
+# cho cùng một câu hỏi (maxsize=128 query gần nhất)
+_context_cache: dict = {}
+_MAX_CACHE = 128
+
+def _clean_markdown(text: str) -> str:
+    text = re.sub(r'[*_]{1,2}', '', text)
+    text = re.sub(r'#+\s+', '', text)
+    return text.strip()
+
 
 class ChatbotService:
     def __init__(self):
         api_key = os.getenv("GOOGLE_API_KEY")
 
-        # 1. Khởi tạo LLM Gemini - chỉ dùng 1 lần gọi duy nhất mỗi tin nhắn
+        # 1. LLM - streaming enabled
         self.llm = ChatGoogleGenerativeAI(
-            model="gemini-3.1-flash-lite-preview",
+            model="gemini-2.5-flash-lite",   # Nhanh hơn preview, stable hơn
             temperature=0.3,
-            google_api_key=api_key
+            google_api_key=api_key,
+            streaming=True                   # Bật streaming
         )
 
-        # 2. Khởi tạo Embeddings để tìm kiếm trong ChromaDB
+        # 2. Embeddings
         self.embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/gemini-embedding-001",  # Model embedding khả dụng trên API key này
+            model="models/gemini-embedding-001",
             google_api_key=api_key
         )
 
-        # 3. Kết nối vào ChromaDB đã được ingest sẵn
+        # 3. ChromaDB
         self.vector_db = Chroma(
             persist_directory=os.getenv("VECTOR_DB_PATH"),
             embedding_function=self.embeddings
         )
 
-    def _retrieve_context(self, query: str, k: int = 10) -> str:
-        """Tìm kiếm thông tin liên quan từ ChromaDB (không tốn LLM API call)"""
-        docs = self.vector_db.similarity_search(query, k=k)
-        if not docs:
-            return "Không tìm thấy thông tin liên quan."
-        return "\n---\n".join([doc.page_content for doc in docs])
-
-    def chat(self, user_message: str, chat_history: list) -> str:
-        """
-        Xử lý một tin nhắn của người dùng.
-        - Bước 1: Tìm thông tin từ ChromaDB (0 LLM call).
-        - Bước 2: Gọi LLM 1 lần duy nhất để tạo câu trả lời.
-        Tổng cộng: 1 LLM call / 1 tin nhắn.
-        """
-        # Bước 1: Tìm ngữ cảnh liên quan từ vector DB
-        context = self._retrieve_context(user_message)
-        print("\n--- DEBUG CONTEXT ---")
-        print(f"User Message: {user_message}")
-        print(f"Retrieved Context:\n{context}")
-        print("---------------------\n")
-
-        # Bước 2: Xây dựng prompt với ngữ cảnh + lịch sử hội thoại
-        prompt = ChatPromptTemplate.from_messages([
+        # 4. Prompt template (khởi tạo 1 lần, tái sử dụng)
+        self.prompt = ChatPromptTemplate.from_messages([
             ("system", SYSTEM_PROMPT),
             MessagesPlaceholder(variable_name="history"),
             ("human", "{question}")
         ])
+        self.chain = self.prompt | self.llm
 
-        # Chuyển đổi chat_history sang định dạng LangChain Messages
-        history_messages = []
-        for turn in chat_history:
-            history_messages.append(HumanMessage(content=turn["human"]))
-            history_messages.append(AIMessage(content=turn["ai"]))
+    def _retrieve_context(self, query: str, k: int = 5) -> str:
+        """
+        Tìm kiếm ChromaDB với cache:
+        - Lần đầu: gọi Gemini Embedding + ChromaDB (~300-500ms)
+        - Lần sau cùng câu hỏi: trả về ngay từ cache (~0ms)
+        """
+        # Dùng hash để làm cache key (tránh lưu string dài)
+        cache_key = hashlib.md5(query.lower().strip().encode()).hexdigest()
 
-        # Bước 3: Gọi LLM (CHỈ 1 LẦN)
-        chain = prompt | self.llm
-        response = chain.invoke({
+        if cache_key in _context_cache:
+            print(f"[CACHE HIT] query='{query[:40]}...'")
+            return _context_cache[cache_key]
+
+        docs = self.vector_db.similarity_search(query, k=k)
+        context = "\n---\n".join([doc.page_content for doc in docs]) if docs else "Không tìm thấy thông tin liên quan."
+
+        # Lưu vào cache (giới hạn kích thước)
+        if len(_context_cache) >= _MAX_CACHE:
+            # Xóa 1 entry cũ nhất (FIFO đơn giản)
+            oldest_key = next(iter(_context_cache))
+            del _context_cache[oldest_key]
+        _context_cache[cache_key] = context
+
+        print(f"[CACHE MISS] query='{query[:40]}' → {len(docs)} docs")
+        return context
+
+    def _build_history(self, chat_history: list) -> list:
+        """Chuyển đổi chat_history sang LangChain Messages, chỉ giữ 5 lượt gần nhất."""
+        recent = chat_history[-5:]   # Giảm từ 10 → 5 lượt: prompt ngắn hơn = nhanh hơn
+        messages = []
+        for turn in recent:
+            messages.append(HumanMessage(content=turn["human"]))
+            messages.append(AIMessage(content=turn["ai"]))
+        return messages
+
+    # ------------------------------------------------------------------
+    # Non-streaming: dùng cho các client không hỗ trợ SSE
+    # ------------------------------------------------------------------
+    def chat(self, user_message: str, chat_history: list) -> str:
+        context = self._retrieve_context(user_message)
+        print(f"\n[DEBUG] User: {user_message}")
+        print(f"[DEBUG] Context ({len(context)} chars):\n{context[:300]}...\n")
+
+        response = self.chain.invoke({
             "context": context,
-            "history": history_messages,
+            "history": self._build_history(chat_history),
             "question": user_message
         })
 
-        # Xử lý response.content: model mới có thể trả về list thay vì string
         content = response.content
         if isinstance(content, list):
-            # Ghép tất cả phần text lại thành một chuỗi
             content = "".join(
                 part["text"] for part in content
                 if isinstance(part, dict) and part.get("type") == "text"
             )
-            
-        # Loại bỏ các ký tự Markdown thủ công để đảm bảo an toàn
-        import re
-        content = re.sub(r'[*_]{1,2}', '', content) # Xoá ** và * và _
-        content = re.sub(r'#+\s+', '', content) # Xoá # của thẻ heading
-        
-        return content.strip()
+        return _clean_markdown(content)
+
+    # ------------------------------------------------------------------
+    # Streaming: trả về từng chunk ngay khi Gemini sinh ra
+    # ------------------------------------------------------------------
+    def chat_stream(self, user_message: str, chat_history: list) -> Generator[str, None, None]:
+        """
+        Generator yield từng đoạn text ngay khi LLM trả về.
+        User thấy chữ xuất hiện gần như ngay lập tức.
+        """
+        context = self._retrieve_context(user_message)
+        print(f"\n[STREAM] User: {user_message}")
+
+        for chunk in self.chain.stream({
+            "context": context,
+            "history": self._build_history(chat_history),
+            "question": user_message
+        }):
+            content = chunk.content
+            if isinstance(content, list):
+                content = "".join(
+                    part["text"] for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+            if content:
+                # Loại bỏ markdown từng chunk
+                cleaned = re.sub(r'[*_]{1,2}', '', content)
+                cleaned = re.sub(r'#+\s+', '', cleaned)
+                if cleaned:
+                    yield cleaned
